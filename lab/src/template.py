@@ -48,21 +48,51 @@ def run_delete_visibility_drill(
         - tombstone_events: List[Dict[str, Any]]  (events with key == delete_shipment_id and value is None)
         - cdc_hop_statuses: List[str]  (ordered statuses captured in WAL for hop_shipment_id)
     """
-    # TODO 1: Implement Milestone 1 using SourceDatabase:
-    # 1. Load seed shipments from seed_path (default: RAW_DATA_DIR / "logix_shipments_seed.json")
-    # 2. Create replication slot "logix_m1_slot" at start_lsn=0
-    # 3. Insert all seed shipments
-    # 4. Update hop_shipment_id: IN_TRANSIT -> DELIVERY_FAILED -> COD_COLLECTED
-    # 5. Hard-delete delete_shipment_id
-    # 6. Compare extract_nightly_batch() vs. read_cdc_events("logix_m1_slot", include_tombstones=True)
-    _ = (seed_path, delete_shipment_id, hop_shipment_id)
+    path = seed_path or RAW_DATA_DIR / "logix_shipments_seed.json"
+    shipments = json.loads(path.read_text(encoding="utf-8"))
+    db = SourceDatabase()
+    db.create_replication_slot("logix_m1_slot", start_lsn=0)
+
+    for shipment in shipments:
+        db.insert_shipment(shipment)
+
+    hop = next(item for item in shipments if item["shipment_id"] == hop_shipment_id)
+    base_ts = int(hop["updated_at_ms"])
+    db.update_shipment_status(hop_shipment_id, "IN_TRANSIT", base_ts + 1)
+    db.update_shipment_status(hop_shipment_id, "DELIVERY_FAILED", base_ts + 2)
+    db.update_shipment_status(hop_shipment_id, "COD_COLLECTED", base_ts + 3)
+
+    db.hard_delete_shipment(delete_shipment_id, base_ts + 4)
+
+    batch = db.extract_nightly_batch()
+    cdc = db.read_cdc_events("logix_m1_slot", include_tombstones=True)
+    delete_events = [
+        event for event in cdc
+        if event["key"] == delete_shipment_id
+        and event["value"] is not None
+        and event["value"]["op"] == "d"
+    ]
+    tombstones = [
+        event for event in cdc
+        if event["key"] == delete_shipment_id and event["value"] is None
+    ]
+    hop_statuses = [
+        event["value"]["after"]["status"]
+        for event in cdc
+        if event["key"] == hop_shipment_id
+        and event["value"] is not None
+        and event["value"]["op"] in ("c", "u", "r")
+    ]
     return {
-        "batch_shipment_ids": [],
-        "batch_saw_delete": True,
-        "batch_saw_intermediate_failed": True,
-        "cdc_delete_events": [],
-        "tombstone_events": [],
-        "cdc_hop_statuses": [],
+        "batch_shipment_ids": [item["shipment_id"] for item in batch],
+        "batch_saw_delete": delete_shipment_id in {item["shipment_id"] for item in batch},
+        "batch_saw_intermediate_failed": any(
+            item["shipment_id"] == hop_shipment_id and item["status"] == "DELIVERY_FAILED"
+            for item in batch
+        ),
+        "cdc_delete_events": delete_events,
+        "tombstone_events": tombstones,
+        "cdc_hop_statuses": hop_statuses,
     }
 
 
@@ -83,9 +113,20 @@ def write_order_and_outbox_atomic(
     inserting the outbox record so the transaction rolls back BOTH writes.
     Return True on commit.
     """
-    # TODO 2: Replace placeholder with atomic transaction implementation.
-    _ = (db, order, event_id, event_type, fail_after_order)
-    return False
+    with db.transaction():
+        db.insert_shipment(order)
+        if fail_after_order:
+            raise RuntimeError("simulated failure after order insert")
+        db.insert_outbox_event(
+            {
+                "id": event_id,
+                "aggregatetype": "Shipment",
+                "aggregateid": order["shipment_id"],
+                "type": event_type,
+                "payload": json.dumps(order, sort_keys=True),
+            }
+        )
+    return True
 
 
 def route_outbox_event(
@@ -101,9 +142,13 @@ def route_outbox_event(
         - Kafka message value: parsed JSON dict from outbox_record["payload"]
         - Headers: {"event_id": outbox_record["id"], "event_type": outbox_record["type"]}
     """
-    # TODO 3: Replace placeholder with broker.produce(...) call using Outbox Event Router rules.
-    _ = (outbox_record, topic_prefix)
-    return broker.produce("placeholder.topic", key="placeholder", value=None)
+    topic = f"{topic_prefix}.outbox.event.{outbox_record['aggregatetype']}"
+    return broker.produce(
+        topic,
+        key=outbox_record["aggregateid"],
+        value=json.loads(outbox_record["payload"]),
+        headers={"event_id": outbox_record["id"], "event_type": outbox_record["type"]},
+    )
 
 
 # =============================================================================
@@ -133,9 +178,36 @@ def consume_batch_with_sink(
            for every touched partition.
         6. Return number of processed messages.
     """
-    # TODO 4: Replace placeholder with at-least-once consumer loop.
-    _ = (broker, topic, group_id, sink, crash_after_n)
-    return 0
+    processed_count = 0
+    touched: Dict[int, int] = {}
+    for msg in broker.poll_ordered_by_lsn(topic, group_id):
+        touched[msg.partition] = msg.offset + 1
+        if msg.value is None:
+            continue
+
+        event = msg.value
+        op = event.get("op")
+        lsn = int(event["lsn"])
+        if op in ("c", "u", "r"):
+            row = event["after"]
+            if sink.mode == "merge":
+                sink.upsert_shipment(
+                    row["shipment_id"], row["depot_id"], row["cod_amount_vnd"], row["status"], lsn
+                )
+            else:
+                sink.append_shipment(
+                    row["shipment_id"], row["depot_id"], row["cod_amount_vnd"], row["status"], lsn
+                )
+        elif op == "d" and sink.mode == "merge":
+            sink.delete_shipment(event["before"]["shipment_id"], lsn)
+
+        processed_count += 1
+        if crash_after_n is not None and processed_count == crash_after_n:
+            raise SimulatedCrashError(f"simulated crash after {processed_count} messages")
+
+    for partition, next_offset in touched.items():
+        broker.commit_offset(topic, group_id, partition, next_offset)
+    return processed_count
 
 
 def run_crash_and_replay_proof(
